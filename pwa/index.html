@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#0B1220" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Ramuntxo" />
+  <title>Ramuntxo — Assistant Vocal Personnel</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/png" href="./icons/icon-192.png" />
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <main class="app-shell">
+    <header class="app-header">
+      <div class="brand">
+        <img src="./icons/ramuntxo.png" alt="Logo Ramuntxo" class="brand-logo" />
+        <div class="brand-text">
+          <h1>Ramuntxo — Assistant Vocal Personnel</h1>
+          <p>Version mobile et tablette 100 % locale • Autonome (sans connexion au PC)</p>
+        </div>
+      </div>
+      <div class="status-group">
+        <div id="statusBadge" class="status-badge" data-state="veille" role="status" aria-live="polite">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="statusText">En veille</span>
+        </div>
+        <button id="installBtn" type="button" class="install-btn">Installer sur l'écran d'accueil</button>
+      </div>
+    </header>
+
+    <!-- Panneau de confirmation obligatoire -->
+    <section id="confirmPanel" class="panel confirm-panel" aria-live="assertive">
+      <h2>Confirmation obligatoire avant validation</h2>
+      <div id="confirmSummary" class="confirm-summary"></div>
+      <div class="confirm-actions">
+        <button id="btnConfirmYes" type="button" class="btn btn-confirm">Oui, valide</button>
+        <button id="btnConfirmCancel" type="button" class="btn btn-stop">Annule</button>
+      </div>
+    </section>
+
+    <!-- Commandes vocales principales -->
+    <section class="panel" aria-label="Contrôle vocal principal">
+      <h2>Contrôle vocal mains libres</h2>
+      <div class="primary-actions">
+        <button id="btnListen" type="button" class="btn btn-listen" aria-pressed="false">
+          Activer l'écoute (« Ramuntxo »)
+        </button>
+        <button id="btnStop" type="button" class="btn btn-stop">
+          Stop (couper la voix)
+        </button>
+      </div>
+
+      <div class="quick-grid">
+        <button type="button" class="btn" data-cmd="où suis-je">Où suis-je ?</button>
+        <button type="button" class="btn" data-cmd="répète">Répète</button>
+        <button type="button" class="btn" data-cmd="épelle">Épelle</button>
+        <button type="button" class="btn" data-cmd="détails">Détails</button>
+        <button type="button" class="btn" data-cmd="moins vite">Moins vite</button>
+        <button type="button" class="btn" data-cmd="plus vite">Plus vite</button>
+        <button type="button" class="btn" data-cmd="annule">Annule</button>
+        <button type="button" class="btn" data-cmd="dodo ramuntxo">Dodo Ramuntxo</button>
+      </div>
+
+      <form id="textForm" class="text-form" autocomplete="off">
+        <label for="textInput" class="sr-only" style="position:absolute;left:-9999px;">Saisir une commande vocale</label>
+        <input id="textInput" class="text-input" type="text" placeholder="Ou tapez une commande (ex. : Écris un mail à..., Cherche sur Google..., Où suis-je ?)" />
+        <button type="submit" class="btn">Envoyer</button>
+      </form>
+    </section>
+
+    <!-- Transcription en direct & Réponse -->
+    <section class="grid-two">
+      <div class="panel">
+        <h2>Transcription en direct</h2>
+        <div id="liveTranscript" class="transcript-box" aria-live="polite">
+          En attente. Dites « Ramuntxo » (Ramountcho) ou appuyez sur Activer l'écoute.
+        </div>
+        <div class="meta-bar">
+          <span class="meta-pill">Mot de réveil : Ramuntxo / Ramountcho</span>
+          <span class="meta-pill">Veille : Dodo Ramuntxo</span>
+          <span class="meta-pill" id="rateDisplay">Vitesse : 100 %</span>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>Dernière réponse de Ramuntxo</h2>
+        <div id="assistantReply" class="transcript-box" aria-live="polite">
+          Bonjour. Je suis Ramuntxo, prêt à vous aider sur votre téléphone ou tablette.
+        </div>
+        <div class="settings-row">
+          <label for="voiceSelect">Voix française :</label>
+          <select id="voiceSelect" class="voice-select" aria-label="Choisir la voix française"></select>
+        </div>
+      </div>
+    </section>
+
+    <!-- Écosystème Google (compte déjà connecté sur l'appareil) -->
+    <section class="panel" aria-label="Accès rapide Google">
+      <h2>Écosystème Google (synchronisé via votre compte Google)</h2>
+      <div class="quick-grid">
+        <button type="button" class="btn btn-google" id="btnComposeGmail">Dicter un e-mail Gmail</button>
+        <a class="btn btn-google" href="https://mail.google.com/" target="_blank" rel="noopener">Ouvrir Gmail</a>
+        <a class="btn btn-google" href="https://drive.google.com/" target="_blank" rel="noopener">Ouvrir Google Drive</a>
+        <a class="btn btn-google" href="https://calendar.google.com/" target="_blank" rel="noopener">Ouvrir Google Agenda</a>
+        <a class="btn btn-google" href="https://www.google.com/" target="_blank" rel="noopener">Recherche Google</a>
+      </div>
+      <p class="hint-box" style="margin-top:12px;">
+        <strong>Sécurité active :</strong> Ramuntxo ne valide et n'envoie jamais rien sans votre accord explicite (« Oui, valide ») après relecture vocale complète. Aucun mot de passe n'est jamais dicté ni lu à voix haute.
+      </p>
+    </section>
+
+    <!-- Historique des actions -->
+    <section class="panel" aria-label="Historique des actions">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:12px;">
+        <h2 style="margin:0;">Historique des actions</h2>
+        <button id="btnClearHistory" type="button" class="btn" style="min-height:46px;padding:8px 14px;font-size:0.95rem;">Effacer l'historique</button>
+      </div>
+      <ul id="historyList" class="history-list"></ul>
+    </section>
+  </main>
+
+  <script src="./app.js"></script>
+</body>
+</html>

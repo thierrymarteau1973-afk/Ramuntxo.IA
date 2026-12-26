@@ -1,0 +1,38 @@
+# Environnements et caches Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Données personnelles, clés, sessions et fichiers audio temporaires
+.env
+.env.*
+*.key
+*.pem
+*credentials*.json
+*token*.json
+*secret*
+desktop/data/
+desktop/logs/
+desktop/tmp_audio/
+desktop/models_cache/
+*.wav
+*.mp3
+*.ogg
+*.flac
+*.log
+
+# Profils navigateur et caches locaux
+chrome_profile/
+RamuntxoProfile/
+.playwright/
+
+# Fichiers système Windows / macOS / IDE
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
