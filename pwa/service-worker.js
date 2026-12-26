@@ -1,4 +1,4 @@
-const CACHE_NAME = "ramuntxo-pwa-v1";
+const CACHE_NAME = "ramuntxo-pwa-v2";
 const ASSETS = [
   "./",
   "./index.html",

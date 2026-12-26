@@ -69,10 +69,17 @@ def classify_device_priority(name: str) -> tuple[int, str]:
 class AudioManager:
     """Routeur audio prioritaire, résilient aux déconnexions à chaud, avec synthèse de bips."""
 
-    def __init__(self) -> None:
+    def __init__(self, preferred_input: str = "auto", preferred_output: str = "auto") -> None:
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
+        self.preferred_input = preferred_input
+        self.preferred_output = preferred_output
         self.current_route = self.refresh_devices()
+
+    def set_preferences(self, preferred_input: str = "auto", preferred_output: str = "auto") -> AudioRoute:
+        self.preferred_input = preferred_input or "auto"
+        self.preferred_output = preferred_output or "auto"
+        return self.refresh_devices(reinit=True)
 
     def _reinit_portaudio(self) -> None:
         """Réinitialise proprement PortAudio sans faire planter l'assistant."""
@@ -133,6 +140,16 @@ class AudioManager:
     def _pick_best(self, devices: list[dict], direction: str) -> tuple[Optional[int], str, str]:
         ch_key = "max_input_channels" if direction == "input" else "max_output_channels"
         candidates = [d for d in devices if d[ch_key] > 0 and d["priority_rank"] < 99]
+
+        # Respecter un choix manuel effectué dans les Paramètres s'il est toujours branché
+        pref = self.preferred_input if direction == "input" else self.preferred_output
+        if pref and pref != "auto":
+            matched = [d for d in candidates if d["name"] == pref]
+            if matched:
+                matched.sort(key=lambda d: d["hostapi_rank"])
+                best = matched[0]
+                return best["index"], best["name"], f"Manuel ({best['priority_label']})"
+
         if not candidates:
             # Repli sur périphérique par défaut système
             try:

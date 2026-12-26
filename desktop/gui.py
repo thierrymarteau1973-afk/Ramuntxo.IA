@@ -1,25 +1,20 @@
-"""Interface graphique PC Windows de Ramuntxo — Assistant Vocal Personnel.
+"""Interface PC Windows repensée pour un utilisateur aveugle / malvoyant (substitution clavier & souris par la voix).
 
-Design accessible à haut contraste (utilisable par une personne malvoyante comme voyante) :
-- Fond sombre bleu nuit (#0B1220), texte blanc lisible (#FFFFFF), contours nets autour de chaque élément cliquable.
-- Logo officiel Ramuntxo (fenêtre .ico + en-tête PNG).
-- État en temps réel (En veille / À l'écoute / En cours / Confirmation requise).
-- Transcription en direct + historique des actions.
-- Raccourci clavier global Ctrl + Espace (fonctionne depuis n'importe quelle application Windows).
+Principes clés :
+- Interface épurée, très contrastée (Bleu nuit OU Noir pur & Jaune vif), police ajustable jusqu'à Très Grand.
+- Bouton ⚙ Paramètres bien visible (ou Ctrl+, ou "Ouvre les paramètres") pour tout personnaliser.
+- 2 boutons géants (Écouter / Stop) + 4 boutons d'usage réel (Mode Dictée clavier vocal, Où suis-je / Lire l'écran, Lister les boutons cliquables, Piloter Chrome & Google).
+- Mode lecteur d'écran intégré : annonce à voix haute le bouton sélectionné au clavier (Tab).
+- Latence minimale : exécution <100 ms des commandes clavier/souris + cache RAM 0 ms + streaming Ollama -> TTS phrase par phrase.
 """
 from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes
 import logging
-import os
-import subprocess
 import threading
-import time
 import tkinter as tk
 from datetime import datetime
-from pathlib import Path
-from tkinter import ttk
 from typing import Optional
 
 from PIL import Image, ImageTk
@@ -29,16 +24,17 @@ from desktop.brain import RamuntxoBrain
 from desktop.chrome_controller import ChromeCDPController
 from desktop.config import (
     APP_TITLE,
-    DEFAULT_CHROME_EXE,
-    DEFAULT_CHROME_PROFILE,
-    FRENCH_EDGE_VOICES,
+    FONT_SCALES,
     LOGO_ICO,
     LOGO_PNG,
     RamuntxoConfig,
+    THEMES,
+    VOICE_CATALOG,
     ensure_openjarvis_config,
 )
 from desktop.echo_feedback import EchoFeedback
 from desktop.safety_guard import SafetyGuard
+from desktop.settings_dialog import SettingsDialog
 from desktop.stt_engine import STTEngine
 from desktop.tts_engine import TTSEngine
 from desktop.wake_commands import extract_spellable_token, parse_voice_input, spell_out_french
@@ -46,33 +42,22 @@ from desktop.windows_controller import WindowsUIAController
 
 log = logging.getLogger("ramuntxo.gui")
 
-# Palette bleu nuit haut contraste
-BG_MAIN = "#0B1220"
-BG_PANEL = "#131E33"
-BG_BOX = "#090F1B"
-BG_BTN = "#1A2942"
-BG_BTN_ACTIVE = "#253C61"
-FG_WHITE = "#FFFFFF"
-FG_MUTED = "#CBD5E1"
-BORDER_CYAN = "#60A5FA"
-ACCENT_GOLD = "#F5B841"
-ACCENT_GREEN = "#22C55E"
-ACCENT_RED = "#EF4444"
-ACCENT_AMBER = "#F59E0B"
-ACCENT_BLUE = "#38BDF8"
-
 
 class GlobalHotkeyListener(threading.Thread):
-    """Écoute Ctrl + Espace globalement sous Windows via RegisterHotKey (aucun droit admin requis)."""
+    """Raccourcis globaux Windows sans droits admin : Ctrl+Espace (Écouter/Stop) et Ctrl+Maj+D (Mode Dictée)."""
 
     MOD_CONTROL = 0x0002
+    MOD_SHIFT = 0x0004
     VK_SPACE = 0x20
+    VK_D = 0x44
     WM_HOTKEY = 0x0312
-    HOTKEY_ID = 0x5241  # 'RA'
+    ID_LISTEN = 0x5241
+    ID_DICTATION = 0x5242
 
-    def __init__(self, on_trigger) -> None:
+    def __init__(self, on_listen, on_dictation) -> None:
         super().__init__(daemon=True)
-        self.on_trigger = on_trigger
+        self.on_listen = on_listen
+        self.on_dictation = on_dictation
         self._stop_flag = False
         self._tid = None
 
@@ -80,38 +65,43 @@ class GlobalHotkeyListener(threading.Thread):
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
         self._tid = kernel32.GetCurrentThreadId()
-        registered = user32.RegisterHotKey(None, self.HOTKEY_ID, self.MOD_CONTROL, self.VK_SPACE)
-        if not registered:
-            log.warning("Ctrl+Espace global déjà utilisé par une autre app (raccourci local actif).")
-            return
+        user32.RegisterHotKey(None, self.ID_LISTEN, self.MOD_CONTROL, self.VK_SPACE)
+        user32.RegisterHotKey(None, self.ID_DICTATION, self.MOD_CONTROL | self.MOD_SHIFT, self.VK_D)
         try:
             msg = ctypes.wintypes.MSG()
             while not self._stop_flag:
                 res = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
                 if res <= 0:
                     break
-                if msg.message == self.WM_HOTKEY and msg.wParam == self.HOTKEY_ID:
-                    self.on_trigger()
+                if msg.message == self.WM_HOTKEY:
+                    if msg.wParam == self.ID_LISTEN:
+                        self.on_listen()
+                    elif msg.wParam == self.ID_DICTATION:
+                        self.on_dictation()
         finally:
-            user32.UnregisterHotKey(None, self.HOTKEY_ID)
+            user32.UnregisterHotKey(None, self.ID_LISTEN)
+            user32.UnregisterHotKey(None, self.ID_DICTATION)
 
     def stop(self) -> None:
         self._stop_flag = True
         if self._tid:
             try:
-                ctypes.windll.user32.PostThreadMessageW(self._tid, 0x0012, 0, 0)  # WM_QUIT
+                ctypes.windll.user32.PostThreadMessageW(self._tid, 0x0012, 0, 0)
             except Exception:
                 pass
 
 
 class RamuntxoDesktopApp:
-    """Application complète PC Windows Ramuntxo."""
+    """Application PC Windows complète centrée sur la substitution vocale du clavier et de la souris."""
 
     def __init__(self, headless_announce_ready: bool = True, start_stt: bool = True) -> None:
         self.cfg = RamuntxoConfig.load()
         ensure_openjarvis_config(self.cfg)
 
-        self.audio = AudioManager()
+        self.audio = AudioManager(
+            preferred_input=self.cfg.audio_input_device,
+            preferred_output=self.cfg.audio_output_device,
+        )
         self.tts = TTSEngine(self.cfg, self.audio)
         self.stt = STTEngine(self.cfg, self.audio)
         self.echo = EchoFeedback(self.audio, interval_sec=self.cfg.echo_interval_sec)
@@ -120,374 +110,387 @@ class RamuntxoDesktopApp:
         self.windows = WindowsUIAController(self.safety)
         self.brain = RamuntxoBrain(self.cfg, self.chrome, self.windows, self.safety)
 
-        self.is_awake = False
+        self.is_awake = bool(self.cfg.handsfree_on_start)
         self.last_spoken = "Ramuntxo prêt."
-        self.last_details = (
-            "Ramuntxo fonctionne en local avec Ollama et Whisper. "
-            "Commandes prioritaires : Stop, Annule, Répète, Où suis-je, Plus vite, Moins vite, Épelle, Détails, Dodo Ramuntxo."
-        )
+        self.last_details = ""
         self.last_spellable = ""
         self._busy_lock = threading.Lock()
         self._announce_ready = headless_announce_ready
         self._start_stt = start_stt
+        self._logo_photo: Optional[ImageTk.PhotoImage] = None
 
         self.root = tk.Tk()
         self.root.title(APP_TITLE)
-        self.root.configure(bg=BG_MAIN)
-        self.root.geometry("1040x760")
-        self.root.minsize(780, 620)
+        self.root.geometry("980x740")
+        self.root.minsize(760, 600)
         self._apply_window_icon()
 
-        self._logo_photo: Optional[ImageTk.PhotoImage] = None
+        self._main_container: Optional[tk.Frame] = None
         self._build_ui()
 
-        # Raccourci local + global Ctrl+Espace
+        # Raccourcis clavier locaux & globaux
         self.root.bind_all("<Control-space>", lambda _e: self.toggle_listen_shortcut())
-        self.hotkey = GlobalHotkeyListener(lambda: self.root.after(0, self.toggle_listen_shortcut))
+        self.root.bind_all("<Escape>", lambda _e: self.stop_all_action())
+        self.root.bind_all("<Control-comma>", lambda _e: self.open_settings())
+
+        self.hotkey = GlobalHotkeyListener(
+            on_listen=lambda: self.root.after(0, self.toggle_listen_shortcut),
+            on_dictation=lambda: self.root.after(0, self.toggle_dictation_mode),
+        )
         self.hotkey.start()
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
-        self.root.after(350, self._on_startup)
+        self.root.after(250, self._on_startup)
 
     def _apply_window_icon(self) -> None:
         try:
-            # Identifiant d'application Windows pour afficher l'icône Ramuntxo dans la barre des tâches
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Ramuntxo.AssistantVocal.1")
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Ramuntxo.AssistantVocal.2")
         except Exception:
             pass
         if LOGO_ICO.exists():
             try:
                 self.root.iconbitmap(default=str(LOGO_ICO))
-            except Exception as exc:
-                log.warning("Impossible d'appliquer l'icône .ico : %s", exc)
+            except Exception:
+                pass
+
+    def _fs(self, base_pt: int) -> int:
+        scale = FONT_SCALES.get(self.cfg.font_scale, ("Grand", 1.2))[1]
+        return max(9, int(round(base_pt * scale)))
+
+    def _voice_short_label(self) -> str:
+        for vid, lbl in VOICE_CATALOG:
+            if vid == self.cfg.voice_id:
+                return lbl.split("(")[0].strip()
+        return self.cfg.edge_voice
 
     def _make_btn(
         self,
         parent,
         text: str,
         command,
-        border_color: str = BORDER_CYAN,
-        bg: str = BG_BTN,
-        font_size: int = 12,
-        padx: int = 12,
-        pady: int = 10,
+        border_color: str,
+        bg: str,
+        font_pt: int = 12,
+        pady: int = 12,
+        speak_hint: Optional[str] = None,
     ) -> tk.Frame:
-        """Crée un bouton entouré d'un contour net très visible (accessibilité malvoyant)."""
-        frame = tk.Frame(parent, bg=border_color, padx=2, pady=2)
+        t = THEMES.get(self.cfg.theme, THEMES["navy"])
+        frame = tk.Frame(parent, bg=border_color, padx=3, pady=3)
         btn = tk.Button(
             frame,
             text=text,
             command=command,
             bg=bg,
-            fg=FG_WHITE,
-            activebackground=BG_BTN_ACTIVE,
-            activeforeground=FG_WHITE,
+            fg=t["fg_main"],
+            activebackground=t["bg_btn_active"],
+            activeforeground=t["fg_main"],
             relief=tk.FLAT,
-            font=("Segoe UI", font_size, "bold"),
+            font=("Segoe UI", self._fs(font_pt), "bold"),
             cursor="hand2",
-            padx=padx,
+            padx=12,
             pady=pady,
-            highlightthickness=2,
+            highlightthickness=3,
             highlightbackground=border_color,
             highlightcolor="#FDE047",
+            wraplength=420,
         )
         btn.pack(fill=tk.BOTH, expand=True)
+
+        # Lecteur d'écran intégré : annonce le bouton au focus clavier (Tab) si activé
+        hint = speak_hint or text
+        btn.bind("<FocusIn>", lambda _e, h=hint: self._announce_ui_focus(h))
         frame._button = btn  # type: ignore[attr-defined]
         return frame
 
-    def _build_ui(self) -> None:
-        outer = tk.Frame(self.root, bg=BG_MAIN, padx=16, pady=14)
-        outer.pack(fill=tk.BOTH, expand=True)
+    def _announce_ui_focus(self, label: str) -> None:
+        if not self.cfg.announce_focused_controls or self.tts.is_speaking:
+            return
+        clean = label.replace("🎙", "").replace("⏹", "").replace("⚙", "").replace("✍", "").replace("🧭", "").replace("🔘", "").replace("🌐", "").replace("❓", "").strip()
+        if clean:
+            threading.Thread(
+                target=lambda: self.tts.speak(clean, instant_ack=True),
+                daemon=True,
+            ).start()
 
-        # ---- En-tête : Logo + Titre + Badge d'état ----
-        header_border = tk.Frame(outer, bg=BORDER_CYAN, padx=2, pady=2)
-        header_border.pack(fill=tk.X, pady=(0, 12))
-        header = tk.Frame(header_border, bg=BG_PANEL, padx=16, pady=12)
-        header.pack(fill=tk.X)
+    def _build_ui(self) -> None:
+        if self._main_container is not None:
+            self._main_container.destroy()
+
+        t = THEMES.get(self.cfg.theme, THEMES["navy"])
+        self.root.configure(bg=t["bg_main"])
+
+        outer = tk.Frame(self.root, bg=t["bg_main"], padx=18, pady=14)
+        outer.pack(fill=tk.BOTH, expand=True)
+        self._main_container = outer
+
+        # ---- 1. En-tête : Logo + Titre + État géant + Bouton ⚙ Paramètres ----
+        hdr_border = tk.Frame(outer, bg=t["border"], padx=3, pady=3)
+        hdr_border.pack(fill=tk.X, pady=(0, 14))
+        hdr = tk.Frame(hdr_border, bg=t["bg_panel"], padx=14, pady=12)
+        hdr.pack(fill=tk.X)
 
         if LOGO_PNG.exists():
-            img = Image.open(LOGO_PNG).resize((72, 72), Image.Resampling.LANCZOS)
+            img = Image.open(LOGO_PNG).resize((68, 68), Image.Resampling.LANCZOS)
             self._logo_photo = ImageTk.PhotoImage(img)
-            logo_lbl = tk.Label(header, image=self._logo_photo, bg=ACCENT_GOLD, bd=2, relief=tk.SOLID)
-            logo_lbl.pack(side=tk.LEFT, padx=(0, 14))
+            tk.Label(hdr, image=self._logo_photo, bg=t["bg_panel"], bd=0).pack(side=tk.LEFT, padx=(0, 14))
 
-        title_box = tk.Frame(header, bg=BG_PANEL)
-        title_box.pack(side=tk.LEFT, fill=tk.Y)
+        title_col = tk.Frame(hdr, bg=t["bg_panel"])
+        title_col.pack(side=tk.LEFT, fill=tk.Y)
         tk.Label(
-            title_box,
-            text=APP_TITLE,
-            font=("Segoe UI", 18, "bold"),
-            fg=ACCENT_GOLD,
-            bg=BG_PANEL,
+            title_col,
+            text="RAMUNTXO",
+            font=("Segoe UI", self._fs(18), "bold"),
+            fg=t["accent"],
+            bg=t["bg_panel"],
             anchor="w",
         ).pack(anchor="w")
-        self.subtitle_lbl = tk.Label(
-            title_box,
-            text=f"Local PC • Ollama ({self.brain.active_model}) • Raccourci secours : Ctrl + Espace",
-            font=("Segoe UI", 10),
-            fg=FG_MUTED,
-            bg=BG_PANEL,
+        tk.Label(
+            title_col,
+            text=f"Clavier & Souris Vocaux • Voix : {self._voice_short_label()} • {int(round(self.cfg.speech_rate * 100))} %",
+            font=("Segoe UI", self._fs(9)),
+            fg=t["fg_muted"],
+            bg=t["bg_panel"],
             anchor="w",
-        )
-        self.subtitle_lbl.pack(anchor="w", pady=(2, 0))
+        ).pack(anchor="w")
 
-        self.status_border = tk.Frame(header, bg="#94A3B8", padx=3, pady=3)
-        self.status_border.pack(side=tk.RIGHT, padx=(10, 0))
+        # Bouton Paramètres bien visible à droite
+        self._make_btn(
+            hdr,
+            "⚙ Paramètres",
+            self.open_settings,
+            border_color=t["accent"],
+            bg=t["bg_btn"],
+            font_pt=11,
+            pady=8,
+            speak_hint="Bouton Paramètres. Personnaliser la voix, la latence, le micro et l'affichage.",
+        ).pack(side=tk.RIGHT, padx=(10, 0))
+
+        self.status_border = tk.Frame(hdr, bg=t["green"] if self.is_awake else "#94A3B8", padx=3, pady=3)
+        self.status_border.pack(side=tk.RIGHT)
         self.status_lbl = tk.Label(
             self.status_border,
-            text="● En veille",
-            font=("Segoe UI", 13, "bold"),
-            fg=FG_WHITE,
-            bg=BG_BTN,
-            padx=16,
+            text="● À L'ÉCOUTE" if self.is_awake else "● EN VEILLE",
+            font=("Segoe UI", self._fs(12), "bold"),
+            fg=t["fg_main"],
+            bg="#0F2E1D" if self.is_awake else t["bg_btn"],
+            padx=14,
             pady=8,
         )
         self.status_lbl.pack()
 
-        # ---- Bandeau de confirmation obligatoire (masqué par défaut) ----
-        self.confirm_outer = tk.Frame(outer, bg=ACCENT_AMBER, padx=3, pady=3)
+        # ---- 2. Bandeau Confirmation Obligatoire (masqué sauf si action sensible) ----
+        self.confirm_outer = tk.Frame(outer, bg=t["amber"], padx=4, pady=4)
         self.confirm_inner = tk.Frame(self.confirm_outer, bg="#261B07", padx=14, pady=10)
         self.confirm_inner.pack(fill=tk.X)
         tk.Label(
             self.confirm_inner,
-            text="CONFIRMATION OBLIGATOIRE AVANT VALIDATION FINALE",
-            font=("Segoe UI", 11, "bold"),
-            fg=ACCENT_GOLD,
+            text="⚠ CONFIRMATION VOCALE OBLIGATOIRE — Dites « Oui, valide » ou « Annule »",
+            font=("Segoe UI", self._fs(11), "bold"),
+            fg=t["accent"],
             bg="#261B07",
             anchor="w",
         ).pack(fill=tk.X)
         self.confirm_text_lbl = tk.Label(
             self.confirm_inner,
             text="",
-            font=("Segoe UI", 11),
-            fg=FG_WHITE,
+            font=("Segoe UI", self._fs(11)),
+            fg="#FFFFFF",
             bg="#261B07",
             justify=tk.LEFT,
-            wraplength=920,
+            wraplength=880,
             anchor="w",
         )
         self.confirm_text_lbl.pack(fill=tk.X, pady=(4, 8))
         cbtns = tk.Frame(self.confirm_inner, bg="#261B07")
         cbtns.pack(fill=tk.X)
-        self._make_btn(cbtns, "Oui, valide", self.confirm_yes_action, border_color=ACCENT_GREEN, bg="#14532D").pack(
+        self._make_btn(cbtns, "✅ Oui, valide", self.confirm_yes_action, border_color=t["green"], bg="#14532D", font_pt=12, pady=10).pack(
             side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8)
         )
-        self._make_btn(cbtns, "Annule", self.cancel_action, border_color=ACCENT_RED, bg="#450A0A").pack(
+        self._make_btn(cbtns, "✖ Annule", self.cancel_action, border_color=t["red"], bg="#450A0A", font_pt=12, pady=10).pack(
             side=tk.LEFT, fill=tk.X, expand=True
         )
 
-        # ---- Boutons principaux (Écouter / Stop) ----
-        main_controls = tk.Frame(outer, bg=BG_MAIN)
-        main_controls.pack(fill=tk.X, pady=(0, 10))
+        # ---- 3. Deux Boutons Géants Principaux (Écouter / Stop) ----
+        hero = tk.Frame(outer, bg=t["bg_main"])
+        hero.pack(fill=tk.X, pady=(0, 12))
+        self.hero_frame = hero
+
         self.listen_btn_frame = self._make_btn(
-            main_controls,
-            "Activer l'écoute (« Ramuntxo » / Ctrl+Espace)",
+            hero,
+            "🎙 À L'ÉCOUTE — Appuyez ou Ctrl+Espace" if self.is_awake else "🎙 ACTIVER L'ÉCOUTE (Ctrl+Espace)",
             self.toggle_listen_shortcut,
-            border_color=ACCENT_GREEN,
+            border_color=t["green"],
             bg="#0F2E1D",
-            font_size=13,
-            pady=12,
+            font_pt=13,
+            pady=16,
+            speak_hint="Bouton principal Écouter ou mettre en veille. Raccourci Contrôle Espace.",
         )
         self.listen_btn_frame.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 10))
 
         self._make_btn(
-            main_controls,
-            "STOP (couper la voix)",
-            lambda: self.submit_text("stop", force_awake=True),
-            border_color=ACCENT_RED,
+            hero,
+            "⏹ STOP — COUPER LA VOIX (Échap)",
+            self.stop_all_action,
+            border_color=t["red"],
             bg="#3B1217",
-            font_size=13,
-            pady=12,
+            font_pt=13,
+            pady=16,
+            speak_hint="Bouton Stop. Coupe immédiatement la voix. Touche Échap.",
         ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        # ---- Barre des commandes prioritaires ----
-        quick_row = tk.Frame(outer, bg=BG_MAIN)
-        quick_row.pack(fill=tk.X, pady=(0, 10))
-        for label, cmd in [
-            ("Où suis-je ?", "où suis-je"),
-            ("Répète", "répète"),
-            ("Épelle", "épelle"),
-            ("Détails", "détails"),
-            ("Moins vite", "moins vite"),
-            ("Plus vite", "plus vite"),
-            ("Annule", "annule"),
-            ("Dodo Ramuntxo", "dodo ramuntxo"),
-        ]:
-            self._make_btn(
-                quick_row,
-                label,
-                lambda c=cmd: self.submit_text(c, force_awake=True),
-                font_size=10,
-                padx=8,
-                pady=7,
-            ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=3)
+        # ---- 4. Quatre Gros Boutons Utiles (Remplacement Clavier / Souris / Google) ----
+        grid = tk.Frame(outer, bg=t["bg_main"])
+        grid.pack(fill=tk.X, pady=(0, 12))
+        grid.columnconfigure(0, weight=1)
+        grid.columnconfigure(1, weight=1)
 
-        # ---- Zone centrale : Transcription en direct + Réponse + Audio/Voix ----
-        mid = tk.Frame(outer, bg=BG_MAIN)
-        mid.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
-        mid.columnconfigure(0, weight=1)
-        mid.columnconfigure(1, weight=1)
-        mid.rowconfigure(0, weight=1)
-
-        # Colonne gauche : Transcription en direct & Réponse
-        left_border = tk.Frame(mid, bg=BORDER_CYAN, padx=2, pady=2)
-        left_border.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
-        left_panel = tk.Frame(left_border, bg=BG_PANEL, padx=12, pady=10)
-        left_panel.pack(fill=tk.BOTH, expand=True)
-
-        tk.Label(left_panel, text="Transcription en direct", font=("Segoe UI", 12, "bold"), fg=ACCENT_GOLD, bg=BG_PANEL, anchor="w").pack(fill=tk.X)
-        self.transcript_box = tk.Text(
-            left_panel,
-            height=4,
-            bg=BG_BOX,
-            fg=FG_WHITE,
-            font=("Segoe UI", 12),
-            wrap=tk.WORD,
-            relief=tk.SOLID,
-            bd=2,
-            padx=10,
-            pady=8,
+        self.dictation_btn_frame = self._make_btn(
+            grid,
+            "✍ Mode Dictée (Clavier vocal partout)",
+            self.toggle_dictation_mode,
+            border_color=t["accent"],
+            bg=t["bg_btn"],
+            font_pt=11,
+            pady=12,
+            speak_hint="Mode Dictée. Écrit tout ce que vous dites dans la fenêtre active.",
         )
-        self.transcript_box.pack(fill=tk.X, pady=(4, 10))
-        self.transcript_box.insert("1.0", "En attente. Dites « Ramuntxo » (Ramountcho) ou appuyez sur Ctrl + Espace.")
-        self.transcript_box.configure(state=tk.DISABLED)
+        self.dictation_btn_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 6), pady=(0, 8))
 
-        tk.Label(left_panel, text="Réponse de Ramuntxo", font=("Segoe UI", 12, "bold"), fg=ACCENT_GOLD, bg=BG_PANEL, anchor="w").pack(fill=tk.X)
-        self.reply_box = tk.Text(
-            left_panel,
-            height=5,
-            bg=BG_BOX,
-            fg=FG_WHITE,
-            font=("Segoe UI", 12),
-            wrap=tk.WORD,
-            relief=tk.SOLID,
-            bd=2,
-            padx=10,
-            pady=8,
-        )
-        self.reply_box.pack(fill=tk.BOTH, expand=True, pady=(4, 8))
-        self.reply_box.insert("1.0", "Initialisation en cours...")
-        self.reply_box.configure(state=tk.DISABLED)
-
-        # Barre audio & voix
-        audio_bar = tk.Frame(left_panel, bg=BG_PANEL)
-        audio_bar.pack(fill=tk.X, pady=(4, 0))
-        self.audio_info_lbl = tk.Label(
-            audio_bar,
-            text=self._format_audio_route_label(),
-            font=("Segoe UI", 9),
-            fg=FG_MUTED,
-            bg=BG_PANEL,
-            anchor="w",
-            wraplength=430,
-            justify=tk.LEFT,
-        )
-        self.audio_info_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self._make_btn(
-            audio_bar,
-            "Actualiser audio",
-            self.refresh_audio_action,
-            border_color=ACCENT_BLUE,
-            font_size=9,
-            padx=8,
-            pady=5,
+            grid,
+            "🧭 Où suis-je ? / Lire l'écran",
+            lambda: self.submit_text("où suis-je", force_awake=True),
+            border_color=t["border"],
+            bg=t["bg_btn"],
+            font_pt=11,
+            pady=12,
+            speak_hint="Où suis-je. Annonce l'application, la page et le formulaire actifs.",
+        ).grid(row=0, column=1, sticky="nsew", padx=(6, 0), pady=(0, 8))
+
+        self._make_btn(
+            grid,
+            "🔘 Lister les boutons cliquables (1, 2, 3...)",
+            lambda: self.submit_text("quels sont les boutons", force_awake=True),
+            border_color=t["border"],
+            bg=t["bg_btn"],
+            font_pt=11,
+            pady=12,
+            speak_hint="Lister les boutons et liens cliquables avec leurs numéros.",
+        ).grid(row=1, column=0, sticky="nsew", padx=(0, 6))
+
+        self._make_btn(
+            grid,
+            "🌐 Piloter Chrome & Google (Gmail / Drive)",
+            self.launch_chrome_cdp,
+            border_color=t["cyan"],
+            bg="#102A42",
+            font_pt=11,
+            pady=12,
+            speak_hint="Ouvrir et connecter Google Chrome Ramuntxo pour naviguer à la voix.",
+        ).grid(row=1, column=1, sticky="nsew", padx=(6, 0))
+
+        # ---- 5. Zone Live : Ce que vous dites & Ce que Ramuntxo répond ----
+        live_border = tk.Frame(outer, bg=t["border"], padx=2, pady=2)
+        live_border.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
+        live_panel = tk.Frame(live_border, bg=t["bg_panel"], padx=14, pady=10)
+        live_panel.pack(fill=tk.BOTH, expand=True)
+
+        top_bar = tk.Frame(live_panel, bg=t["bg_panel"])
+        top_bar.pack(fill=tk.X)
+        tk.Label(
+            top_bar,
+            text="Ce que Ramuntxo entend et fait en direct",
+            font=("Segoe UI", self._fs(11), "bold"),
+            fg=t["accent"],
+            bg=t["bg_panel"],
+        ).pack(side=tk.LEFT)
+        self._make_btn(
+            top_bar,
+            "❓ Aide vocale",
+            lambda: self.submit_text("aide", force_awake=True),
+            border_color=t["border"],
+            bg=t["bg_btn"],
+            font_pt=9,
+            pady=4,
+            speak_hint="Aide vocale. Lire les commandes pour remplacer le clavier et la souris.",
         ).pack(side=tk.RIGHT)
 
-        voice_bar = tk.Frame(left_panel, bg=BG_PANEL)
-        voice_bar.pack(fill=tk.X, pady=(8, 0))
-        tk.Label(voice_bar, text="Voix :", font=("Segoe UI", 10, "bold"), fg=FG_WHITE, bg=BG_PANEL).pack(side=tk.LEFT, padx=(0, 6))
-        self.voice_var = tk.StringVar(value=self.cfg.edge_voice)
-        voice_combo = ttk.Combobox(
-            voice_bar,
-            textvariable=self.voice_var,
-            values=[v[0] for v in FRENCH_EDGE_VOICES],
-            state="readonly",
-            width=30,
+        self.transcript_box = tk.Text(
+            live_panel,
+            height=2,
+            bg=t["bg_box"],
+            fg=t["fg_muted"],
+            font=("Segoe UI", self._fs(11)),
+            wrap=tk.WORD,
+            relief=tk.SOLID,
+            bd=2,
+            padx=10,
+            pady=6,
         )
-        voice_combo.pack(side=tk.LEFT, padx=(0, 10))
-        voice_combo.bind("<<ComboboxSelected>>", self._on_voice_change)
+        self.transcript_box.pack(fill=tk.X, pady=(6, 6))
+        self.transcript_box.insert("1.0", "Parlez librement : « Ouvre Gmail », « Mode dictée », « Lis l'écran », « Quels sont les boutons ? », « Descends »...")
+        self.transcript_box.configure(state=tk.DISABLED)
 
-        self.rate_lbl = tk.Label(
-            voice_bar,
-            text=f"Vitesse : {int(round(self.cfg.speech_rate * 100))} %",
-            font=("Segoe UI", 10, "bold"),
-            fg=ACCENT_GOLD,
-            bg=BG_PANEL,
-        )
-        self.rate_lbl.pack(side=tk.RIGHT)
-
-        # Colonne droite : Historique des actions + Raccourcis Google Chrome CDP
-        right_border = tk.Frame(mid, bg=BORDER_CYAN, padx=2, pady=2)
-        right_border.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
-        right_panel = tk.Frame(right_border, bg=BG_PANEL, padx=12, pady=10)
-        right_panel.pack(fill=tk.BOTH, expand=True)
-
-        tk.Label(right_panel, text="Historique des actions", font=("Segoe UI", 12, "bold"), fg=ACCENT_GOLD, bg=BG_PANEL, anchor="w").pack(fill=tk.X)
-        self.history_box = tk.Text(
-            right_panel,
-            bg=BG_BOX,
-            fg=FG_WHITE,
-            font=("Segoe UI", 10),
+        self.reply_box = tk.Text(
+            live_panel,
+            height=4,
+            bg=t["bg_box"],
+            fg=t["fg_main"],
+            font=("Segoe UI", self._fs(12), "bold"),
             wrap=tk.WORD,
             relief=tk.SOLID,
             bd=2,
             padx=10,
             pady=8,
         )
-        self.history_box.pack(fill=tk.BOTH, expand=True, pady=(4, 10))
-        self.history_box.configure(state=tk.DISABLED)
+        self.reply_box.pack(fill=tk.BOTH, expand=True, pady=(0, 6))
+        self.reply_box.insert("1.0", "Initialisation de votre voix française...")
+        self.reply_box.configure(state=tk.DISABLED)
 
-        google_row = tk.Frame(right_panel, bg=BG_PANEL)
-        google_row.pack(fill=tk.X)
-        self._make_btn(google_row, "Chrome Ramuntxo", self.launch_chrome_cdp, border_color=ACCENT_BLUE, bg="#102A42", font_size=10, pady=7).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=2)
-        self._make_btn(google_row, "Gmail", lambda: self.submit_text("ouvre gmail", force_awake=True), border_color=ACCENT_BLUE, bg="#102A42", font_size=10, pady=7).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=2)
-        self._make_btn(google_row, "Drive", lambda: self.submit_text("ouvre drive", force_awake=True), border_color=ACCENT_BLUE, bg="#102A42", font_size=10, pady=7).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=2)
+        # Barre audio discrète
+        r = self.audio.current_route
+        self.audio_lbl = tk.Label(
+            live_panel,
+            text=f"🎧 Audio actif : {r.output_priority} ({r.output_name})  •  Micro : {r.input_name}  •  Whisper : {self.cfg.whisper_model}",
+            font=("Segoe UI", 9),
+            fg=t["fg_muted"],
+            bg=t["bg_panel"],
+            anchor="w",
+        )
+        self.audio_lbl.pack(fill=tk.X)
 
-        # ---- Saisie texte de secours ----
-        input_row = tk.Frame(outer, bg=BG_MAIN)
-        input_row.pack(fill=tk.X)
-        entry_border = tk.Frame(input_row, bg=BORDER_CYAN, padx=2, pady=2)
-        entry_border.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
+        # ---- 6. Saisie texte de secours (pour un accompagnant voyant ou milieu bruyant) ----
+        cmd_row = tk.Frame(outer, bg=t["bg_main"])
+        cmd_row.pack(fill=tk.X)
+        eb = tk.Frame(cmd_row, bg=t["border"], padx=2, pady=2)
+        eb.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
         self.text_entry = tk.Entry(
-            entry_border,
-            bg=BG_BOX,
-            fg=FG_WHITE,
-            insertbackground=FG_WHITE,
-            font=("Segoe UI", 12),
+            eb,
+            bg=t["bg_box"],
+            fg=t["fg_main"],
+            insertbackground=t["fg_main"],
+            font=("Segoe UI", self._fs(11)),
             relief=tk.FLAT,
         )
         self.text_entry.pack(fill=tk.BOTH, expand=True, ipady=8, padx=8)
         self.text_entry.bind("<Return>", lambda _e: self._on_text_submit())
 
-        self._make_btn(input_row, "Envoyer la commande", self._on_text_submit, border_color=ACCENT_GOLD, font_size=11, pady=8).pack(side=tk.RIGHT)
+        self._make_btn(cmd_row, "Exécuter", self._on_text_submit, border_color=t["accent"], bg=t["bg_btn"], font_pt=11, pady=8).pack(side=tk.RIGHT)
 
-    def _format_audio_route_label(self) -> str:
-        r = self.audio.current_route
-        return f"Micro ({r.input_priority}) : {r.input_name}\nSortie ({r.output_priority}) : {r.output_name}"
-
-    def _set_text_widget(self, widget: tk.Text, value: str) -> None:
+    def _set_text(self, widget: tk.Text, value: str) -> None:
         widget.configure(state=tk.NORMAL)
         widget.delete("1.0", tk.END)
         widget.insert("1.0", value)
         widget.configure(state=tk.DISABLED)
 
-    def _append_history(self, role: str, text: str) -> None:
-        ts = datetime.now().strftime("%H:%M:%S")
-        line = f"[{ts}] {role} : {text}\n"
-
-        def _do():
-            self.history_box.configure(state=tk.NORMAL)
-            self.history_box.insert("1.0", line)
-            self.history_box.configure(state=tk.DISABLED)
-
-        self.root.after(0, _do)
-
     def set_status(self, mode: str, custom_text: Optional[str] = None) -> None:
+        t = THEMES.get(self.cfg.theme, THEMES["navy"])
         styles = {
-            "veille": ("#94A3B8", BG_BTN, "● En veille"),
-            "ecoute": (ACCENT_GREEN, "#0F2E1D", "● À l'écoute"),
-            "encours": (ACCENT_BLUE, "#0D293E", "● En cours"),
-            "validation": (ACCENT_AMBER, "#362208", "● Confirmation requise"),
+            "veille": ("#94A3B8", t["bg_btn"], "● EN VEILLE"),
+            "ecoute": (t["green"], "#0F2E1D", "● À L'ÉCOUTE"),
+            "dictee": (t["accent"], "#362506", "● DICTÉE ACTIVE"),
+            "encours": (t["cyan"], "#0D293E", "● EN COURS"),
+            "validation": (t["amber"], "#362208", "● CONFIRMATION"),
         }
         border, bg, default_txt = styles.get(mode, styles["veille"])
         label_txt = f"● {custom_text}" if custom_text else default_txt
@@ -496,11 +499,17 @@ class RamuntxoDesktopApp:
             self.status_border.configure(bg=border)
             self.status_lbl.configure(text=label_txt, bg=bg)
             btn_txt = (
-                "Ramuntxo est à l'écoute (Ctrl+Espace pour mettre en veille)"
+                "🎙 À L'ÉCOUTE — Appuyez ou Ctrl+Espace"
                 if self.is_awake
-                else "Activer l'écoute (« Ramuntxo » / Ctrl+Espace)"
+                else "🎙 ACTIVER L'ÉCOUTE (Ctrl+Espace)"
             )
             self.listen_btn_frame._button.configure(text=btn_txt)  # type: ignore[attr-defined]
+            d_txt = (
+                "✍ DICTÉE ACTIVE (cliquer ou dire « Fin de dictée »)"
+                if self.brain.pc.dictation_mode
+                else "✍ Mode Dictée (Clavier vocal partout)"
+            )
+            self.dictation_btn_frame._button.configure(text=d_txt)  # type: ignore[attr-defined]
 
         self.root.after(0, _do)
 
@@ -508,7 +517,7 @@ class RamuntxoDesktopApp:
         def _do():
             self.confirm_text_lbl.configure(text=text)
             if not self.confirm_outer.winfo_ismapped():
-                self.confirm_outer.pack(fill=tk.X, pady=(0, 10), before=self.listen_btn_frame.master)
+                self.confirm_outer.pack(fill=tk.X, pady=(0, 12), before=self.hero_frame)
 
         self.root.after(0, _do)
 
@@ -519,78 +528,101 @@ class RamuntxoDesktopApp:
 
         self.root.after(0, _do)
 
-    def _speak_async(self, text: str, remember: bool = True, rate_override: Optional[float] = None) -> None:
+    def _speak_async(self, text: str, remember: bool = True, rate_override: Optional[float] = None, instant_ack: bool = False) -> None:
         if remember:
             self.last_spoken = text
             tok = extract_spellable_token(text)
             if tok:
                 self.last_spellable = tok
-        self.root.after(0, lambda: self._set_text_widget(self.reply_box, text))
+        self.root.after(0, lambda: self._set_text(self.reply_box, text))
 
         def _run():
-            self.tts.speak(text, rate=rate_override)
+            self.tts.speak(text, rate=rate_override, instant_ack=instant_ack)
 
         threading.Thread(target=_run, daemon=True).start()
 
     def _on_startup(self) -> None:
-        self._append_history("Système", f"Démarré avec Ollama ({self.brain.active_model})")
-        self.set_status("veille")
+        # Précharger Piper, pré-cache vocal et Ollama en arrière-plan pour latence minimale
+        self.tts.warmup_background()
+        self.brain.warmup_ollama_background()
 
         if self._start_stt:
             self.stt.start_background_loop(
                 on_transcript=lambda txt: self.submit_text(txt, force_awake=False),
-                on_error=lambda msg: self._append_history("Audio", msg),
+                on_error=lambda msg: log.warning("STT: %s", msg),
                 is_tts_playing=lambda: self.tts.is_speaking,
             )
 
         if self._announce_ready:
             def _ready():
                 self.audio.play_wake_beep()
-                engine_used = self.tts.speak("Ramuntxo prêt.")
-                self._append_history("Voix", f"Signal de démarrage joué ({engine_used})")
-                self.root.after(0, lambda: self._set_text_widget(self.reply_box, "Ramuntxo prêt. Dites « Ramuntxo » ou appuyez sur Ctrl + Espace."))
+                greeting = "Ramuntxo prêt. Je vous écoute." if self.is_awake else "Ramuntxo prêt."
+                self.tts.speak(greeting)
+                self.root.after(
+                    0,
+                    lambda: self._set_text(
+                        self.reply_box,
+                        f"{greeting} Dites « Aide » pour connaître les commandes clavier et souris, ou « Ouvre les paramètres ».",
+                    ),
+                )
 
             threading.Thread(target=_ready, daemon=True).start()
 
-    def _on_voice_change(self, _event=None) -> None:
-        self.cfg.edge_voice = self.voice_var.get()
-        self.cfg.save()
-        self._append_history("Voix", f"Voix sélectionnée : {self.cfg.edge_voice}")
-        self._speak_async("Voici ma nouvelle voix française.", remember=False)
+    def open_settings(self) -> None:
+        SettingsDialog(
+            parent=self.root,
+            cfg=self.cfg,
+            audio=self.audio,
+            tts=self.tts,
+            available_ollama_models=self.brain.available_models,
+            on_save=self._apply_new_settings,
+        )
 
-    def refresh_audio_action(self) -> None:
-        self.audio.refresh_devices(reinit=True)
-        self.audio_info_lbl.configure(text=self._format_audio_route_label())
-        self._append_history("Audio", f"Routage mis à jour : {self.audio.current_route.output_priority}")
-        self._speak_async("Périphériques audio réinitialisés.", remember=False)
+    def _apply_new_settings(self) -> None:
+        ensure_openjarvis_config(self.cfg)
+        self.audio.set_preferences(self.cfg.audio_input_device, self.cfg.audio_output_device)
+        self.brain.set_model(self.cfg.ollama_model)
+        self.tts.clear_cache()
+        self.tts.warmup_background()
+        self._build_ui()
+        self.set_status("dictee" if self.brain.pc.dictation_mode else ("ecoute" if self.is_awake else "veille"))
+        self._speak_async("Paramètres enregistrés.", remember=False, instant_ack=True)
 
-    def launch_chrome_cdp(self) -> None:
-        def _go():
-            ok = self.chrome.ensure_chrome_running()
-            if ok:
-                self._append_history("Chrome", "Google Chrome Ramuntxo connecté sur le port CDP 9222")
-                self._speak_async("Google Chrome Ramuntxo est prêt.")
-            else:
-                self._append_history("Chrome", "Impossible de lancer Chrome CDP")
-                self._speak_async("Je n'ai pas pu démarrer Google Chrome Ramuntxo.")
-
-        threading.Thread(target=_go, daemon=True).start()
+    def stop_all_action(self) -> None:
+        self.tts.stop()
+        self.echo.stop()
+        self.set_status("dictee" if self.brain.pc.dictation_mode else ("ecoute" if self.is_awake else "veille"))
 
     def toggle_listen_shortcut(self) -> None:
-        """Déclenche ou coupe l'écoute instantanément (Ctrl + Espace ou bouton principal)."""
         self.tts.stop()
         self.echo.stop()
         if not self.is_awake:
             self.is_awake = True
             self.set_status("ecoute")
-            self._append_history("Activation", "Écoute activée (Ctrl+Espace)")
             threading.Thread(target=self.audio.play_wake_beep, daemon=True).start()
-            self._speak_async("Oui, je vous écoute.", remember=False)
+            self._speak_async("Oui, je vous écoute.", remember=False, instant_ack=True)
         else:
             self.is_awake = False
+            self.brain.pc.dictation_mode = False
             self.set_status("veille")
-            self._append_history("Veille", "Écoute mise en veille")
             threading.Thread(target=self.audio.play_sleep_beep, daemon=True).start()
+
+    def toggle_dictation_mode(self) -> None:
+        if not self.brain.pc.dictation_mode:
+            self.is_awake = True
+            self.submit_text("mode dictée", force_awake=True)
+        else:
+            self.submit_text("fin de dictée", force_awake=True)
+
+    def launch_chrome_cdp(self) -> None:
+        def _go():
+            ok = self.chrome.ensure_chrome_running()
+            if ok:
+                self._speak_async("Google Chrome Ramuntxo est prêt. Dites Ouvre Gmail, Lis l'écran, ou Quels sont les boutons.", instant_ack=False)
+            else:
+                self._speak_async("Impossible de démarrer Chrome Ramuntxo.")
+
+        threading.Thread(target=_go, daemon=True).start()
 
     def _on_text_submit(self) -> None:
         txt = self.text_entry.get().strip()
@@ -609,6 +641,7 @@ class RamuntxoDesktopApp:
         threading.Thread(target=self._process_input, args=(raw_text, force_awake), daemon=True).start()
 
     def _process_input(self, raw_text: str, force_awake: bool) -> None:
+        # En mode dictée, laisser passer le texte directement sauf Stop / Dodo Ramuntxo
         cmd = parse_voice_input(
             raw_text,
             is_awake=(self.is_awake or force_awake),
@@ -619,14 +652,11 @@ class RamuntxoDesktopApp:
         if cmd.kind in ("empty", "ignored_sleeping"):
             return
 
-        self.root.after(0, lambda: self._set_text_widget(self.transcript_box, raw_text))
+        self.root.after(0, lambda: self._set_text(self.transcript_box, f"Vous avez dit : « {raw_text} »"))
 
-        # 1. STOP prioritaire immédiat (hors verrou)
+        # 1. STOP prioritaire absolu
         if cmd.kind == "stop":
-            self.tts.stop()
-            self.echo.stop()
-            self._append_history("Commande", "Stop")
-            self.set_status("ecoute" if self.is_awake else "veille")
+            self.stop_all_action()
             return
 
         with self._busy_lock:
@@ -635,34 +665,31 @@ class RamuntxoDesktopApp:
                 self.tts.stop()
                 self.echo.stop()
                 self.is_awake = False
+                self.brain.pc.dictation_mode = False
                 self.safety.cancel_pending()
                 self._hide_confirmation_banner()
                 self.set_status("veille")
-                self._append_history("Veille", f"Dodo Ramuntxo ({cmd.matched_variant})")
                 self.audio.play_sleep_beep()
-                self.tts.speak("Je passe en veille. Appelez-moi quand vous aurez besoin.")
+                self.tts.speak("Je passe en veille.", instant_ack=True)
                 return
 
-            # 3. Réveil seul : Ramuntxo (Ramountcho...)
+            # 3. Réveil seul : Ramuntxo
             if cmd.kind == "wake":
                 self.is_awake = True
                 self.set_status("ecoute")
-                self._append_history("Réveil", f"Mot détecté : {cmd.matched_variant}")
                 self.audio.play_wake_beep()
-                self._speak_async("Oui, je vous écoute.", remember=False)
+                self._speak_async("Oui, je vous écoute.", remember=False, instant_ack=True)
                 return
 
-            # Si déclenché avec mot de réveil + commande directe
             if cmd.matched_variant and not self.is_awake:
                 self.is_awake = True
                 self.audio.play_wake_beep()
 
             # 4. Protection mots de passe
             if cmd.kind == "password_block":
-                self._append_history("Sécurité", "Protection mot de passe")
                 self._speak_async(
                     "Pour votre sécurité, je ne dicte et ne lis jamais de mot de passe. "
-                    "Appuyez-vous sur le gestionnaire de mots de passe intégré de Google Chrome."
+                    "Laissez le gestionnaire de Google Chrome le remplir."
                 )
                 return
 
@@ -671,131 +698,125 @@ class RamuntxoDesktopApp:
                 approved = self.safety.approve_pending()
                 self._hide_confirmation_banner()
                 if not approved:
-                    self._speak_async("Aucune validation n'est en attente.")
+                    self._speak_async("Aucune validation en attente.", instant_ack=True)
                     return
-                self.set_status("encours", "Validation en cours")
-                self._append_history("Validé", approved.description)
+                self.set_status("encours", "Validation...")
                 try:
-                    if approved.callback:
-                        res = approved.callback()
-                        msg = "C'est validé et exécuté." if isinstance(res, dict) and res.get("ok") else "Action validée."
-                    else:
-                        msg = "C'est validé."
+                    res = approved.callback() if approved.callback else {"ok": True}
+                    msg = "C'est validé." if isinstance(res, dict) and res.get("ok") else "Action effectuée."
                 except Exception as exc:
-                    msg = f"Je n'ai pas pu finaliser l'action : {exc}"
+                    msg = f"Erreur lors de la validation : {exc}"
                 self.set_status("ecoute")
-                self._speak_async(msg)
+                self._speak_async(msg, instant_ack=True)
                 return
 
-            # 6. Annule
-            if cmd.kind == "cancel":
-                if self.safety.has_pending:
-                    cancelled = self.safety.cancel_pending()
-                    self._hide_confirmation_banner()
-                    self.set_status("ecoute")
-                    self._append_history("Annulé", cancelled.description if cancelled else "Action en attente")
-                    self._speak_async("D'accord, j'ai annulé avant validation.")
-                    return
-                if self.brain.last_field_filled:
-                    fq = self.brain.last_field_filled
-                    self.brain.last_field_filled = None
-                    try:
-                        self.chrome.clear_last_field(fq)
-                        self._append_history("Annulé", f"Champ vidé : {fq}")
-                        self._speak_async(f"J'ai effacé le champ {fq}.")
+            # 6. Commandes prioritaires (hors dictée)
+            if not self.brain.pc.dictation_mode:
+                if cmd.kind == "cancel":
+                    if self.safety.has_pending:
+                        self.safety.cancel_pending()
+                        self._hide_confirmation_banner()
+                        self.set_status("ecoute")
+                        self._speak_async("Annulé.", instant_ack=True)
                         return
-                    except Exception:
-                        pass
-                self._append_history("Commande", "Annule")
-                self._speak_async("Dernière saisie annulée.")
-                return
+                    from desktop.pc_control import send_hotkey
 
-            # 7. Répète
-            if cmd.kind == "repeat":
-                self._append_history("Commande", "Répète")
-                self._speak_async(self.last_spoken, remember=False)
-                return
-
-            # 8. Où suis-je ? / État
-            if cmd.kind == "where":
-                self.set_status("encours", "Analyse du contexte")
-                summary, details = self.brain.describe_where_am_i()
-                self.last_details = details
-                self.set_status("ecoute" if self.is_awake else "veille")
-                self._append_history("Où suis-je", summary)
-                self._speak_async(summary)
-                return
-
-            # 9. Plus vite / Moins vite
-            if cmd.kind == "faster":
-                self.cfg.speech_rate = min(1.8, round(self.cfg.speech_rate + 0.15, 2))
-                self.cfg.save()
-                pct = int(round(self.cfg.speech_rate * 100))
-                self.root.after(0, lambda: self.rate_lbl.configure(text=f"Vitesse : {pct} %"))
-                self._append_history("Vitesse", f"Augmentée à {pct} %")
-                self._speak_async(f"C'est noté, j'accélère à {pct} pour cent.")
-                return
-
-            if cmd.kind == "slower":
-                self.cfg.speech_rate = max(0.7, round(self.cfg.speech_rate - 0.15, 2))
-                self.cfg.save()
-                pct = int(round(self.cfg.speech_rate * 100))
-                self.root.after(0, lambda: self.rate_lbl.configure(text=f"Vitesse : {pct} %"))
-                self._append_history("Vitesse", f"Réduite à {pct} %")
-                self._speak_async(f"D'accord, je ralentis à {pct} pour cent.")
-                return
-
-            # 10. Épelle
-            if cmd.kind == "spell":
-                target = cmd.payload or self.last_spellable or extract_spellable_token(self.last_spoken)
-                if not target:
-                    self._speak_async("Je n'ai pas d'adresse e-mail, de code ou de numéro récent à épeler.")
+                    send_hotkey("CTRL", "Z")
+                    self._speak_async("Annulé.", instant_ack=True)
                     return
-                spelled = spell_out_french(target)
-                self._append_history("Épelle", f"{target} → {spelled}")
-                slow_rate = max(0.72, self.cfg.speech_rate - 0.18)
-                self._speak_async(f"J'épelle {target} : {spelled}.", remember=False, rate_override=slow_rate)
-                return
 
-            # 11. Détails
-            if cmd.kind == "details":
-                self._append_history("Détails", "Lecture approfondie")
-                self._speak_async(self.last_details or self.last_spoken, remember=False)
-                return
+                if cmd.kind == "repeat":
+                    self._speak_async(self.last_spoken, remember=False)
+                    return
 
-            # 12. Requête générale -> Brain (OpenJarvis / Ollama + Chrome CDP + Windows UIA) avec Mode Écho permanent
-            self._append_history("Vous", cmd.payload)
-            tok = extract_spellable_token(cmd.payload)
+                if cmd.kind == "where":
+                    summary, details = self.brain.describe_where_am_i()
+                    self.last_details = details
+                    self._speak_async(summary)
+                    return
+
+                if cmd.kind == "faster":
+                    self.cfg.speech_rate = min(1.8, round(self.cfg.speech_rate + 0.15, 2))
+                    self.cfg.save()
+                    pct = int(round(self.cfg.speech_rate * 100))
+                    self._speak_async(f"Vitesse portée à {pct} pour cent.", instant_ack=True)
+                    return
+
+                if cmd.kind == "slower":
+                    self.cfg.speech_rate = max(0.7, round(self.cfg.speech_rate - 0.15, 2))
+                    self.cfg.save()
+                    pct = int(round(self.cfg.speech_rate * 100))
+                    self._speak_async(f"Vitesse réduite à {pct} pour cent.", instant_ack=True)
+                    return
+
+                if cmd.kind == "spell":
+                    target = cmd.payload or self.last_spellable or extract_spellable_token(self.last_spoken)
+                    if not target:
+                        self._speak_async("Aucun e-mail, code ou numéro récent à épeler.", instant_ack=True)
+                        return
+                    spelled = spell_out_french(target)
+                    self._speak_async(f"J'épelle {target} : {spelled}.", remember=False, rate_override=max(0.75, self.cfg.speech_rate - 0.18))
+                    return
+
+                if cmd.kind == "details":
+                    self._speak_async(self.last_details or self.brain.last_details or self.last_spoken, remember=False)
+                    return
+
+            # 7. Dispatch rapide clavier/souris/Chrome/Windows (<50 ms !)
+            tok = extract_spellable_token(cmd.payload or raw_text)
             if tok:
                 self.last_spellable = tok
 
-            self.set_status("encours", "Je réfléchis...")
-            self.echo.start(status_callback=lambda lbl: self.set_status("encours", lbl), label="En cours...")
-
             def _announce_step(step_msg: str) -> None:
                 self.set_status("encours", step_msg)
-                self._append_history("Écho", step_msg)
-                self.tts.speak(step_msg)
+                self.tts.speak(step_msg, instant_ack=True)
 
-            try:
-                result = self.brain.ask(cmd.payload, announce=_announce_step)
-            finally:
+            fast = self.brain._fast_local_intent(cmd.payload or raw_text, announce=_announce_step)
+            if fast is not None:
+                if fast.get("open_settings"):
+                    self.root.after(0, self.open_settings)
+                if fast.get("details"):
+                    self.last_details = fast["details"]
+                reply = fast.get("reply", "")
+                if fast.get("requires_confirmation") or self.safety.has_pending:
+                    self.set_status("validation")
+                    self._show_confirmation_banner(reply)
+                    self.audio.play_confirm_chime()
+                    self._speak_async(reply)
+                else:
+                    self.set_status("dictee" if self.brain.pc.dictation_mode else "ecoute")
+                    if reply:
+                        self._speak_async(reply, instant_ack=bool(fast.get("instant_ack")))
+                return
+
+            # 8. Question ouverte -> Ollama en STREAMING phrase par phrase directement vers le TTS !
+            self.set_status("encours", "Je réfléchis...")
+            if self.cfg.echo_beeps_enabled:
+                self.echo.start(label="Je réfléchis...")
+
+            collected: list[str] = []
+
+            def _sentence_stream():
+                first = True
+                for sentence in self.brain.stream_ollama_sentences(cmd.payload or raw_text):
+                    if first:
+                        self.echo.stop()
+                        first = False
+                    collected.append(sentence)
+                    full_so_far = " ".join(collected)
+                    self.root.after(0, lambda txt=full_so_far: self._set_text(self.reply_box, txt))
+                    yield sentence
                 self.echo.stop()
 
-            reply = result.get("reply", "C'est fait.")
-            if result.get("details"):
-                self.last_details = result["details"]
-
-            if result.get("requires_confirmation") or self.safety.has_pending:
-                self.set_status("validation", "Confirmation requise")
-                self._show_confirmation_banner(reply)
-                self.audio.play_confirm_chime()
-                self._append_history("Confirmation", reply)
-                self._speak_async(reply)
-            else:
-                self.set_status("ecoute" if self.is_awake else "veille")
-                self._append_history("Ramuntxo", reply)
-                self._speak_async(reply)
+            try:
+                self.tts.speak_sentences(_sentence_stream())
+                final = " ".join(collected).strip()
+                if final:
+                    self.last_spoken = final
+                    self.last_details = final
+            finally:
+                self.echo.stop()
+                self.set_status("dictee" if self.brain.pc.dictation_mode else "ecoute")
 
     def on_close(self) -> None:
         self.tts.stop()

@@ -40,6 +40,7 @@ class STTEngine:
         self.cfg = cfg
         self.audio = audio
         self._model = None
+        self._loaded_model_name = ""
         self._model_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._paused = threading.Event()
@@ -48,7 +49,7 @@ class STTEngine:
 
     def ensure_model(self):
         with self._model_lock:
-            if self._model is not None:
+            if self._model is not None and self._loaded_model_name == self.cfg.whisper_model:
                 return self._model
             from faster_whisper import WhisperModel
 
@@ -61,7 +62,8 @@ class STTEngine:
                 compute_type="int8",
                 download_root=str(cache_dir),
             )
-            log.info("Modèle Whisper prêt.")
+            self._loaded_model_name = self.cfg.whisper_model
+            log.info("Modèle Whisper prêt (%s).", self._loaded_model_name)
             return self._model
 
     def transcribe_array(self, audio_f32: np.ndarray) -> str:

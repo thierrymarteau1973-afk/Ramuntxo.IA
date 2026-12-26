@@ -13,14 +13,15 @@
   <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
-<body>
+<body data-theme="navy" data-font="large">
   <main class="app-shell">
+    <!-- En-tête épuré avec bouton Paramètres bien visible -->
     <header class="app-header">
       <div class="brand">
         <img src="./icons/ramuntxo.png" alt="Logo Ramuntxo" class="brand-logo" />
         <div class="brand-text">
-          <h1>Ramuntxo — Assistant Vocal Personnel</h1>
-          <p>Version mobile et tablette 100 % locale • Autonome (sans connexion au PC)</p>
+          <h1>RAMUNTXO</h1>
+          <p>Assistant vocal mains libres • 100 % autonome</p>
         </div>
       </div>
       <div class="status-group">
@@ -28,100 +29,116 @@
           <span class="status-dot" aria-hidden="true"></span>
           <span id="statusText">En veille</span>
         </div>
-        <button id="installBtn" type="button" class="install-btn">Installer sur l'écran d'accueil</button>
+        <button id="btnOpenSettings" type="button" class="btn btn-settings" aria-haspopup="dialog">⚙ Paramètres</button>
+        <button id="installBtn" type="button" class="install-btn">📲 Installer</button>
       </div>
     </header>
 
-    <!-- Panneau de confirmation obligatoire -->
+    <!-- Confirmation obligatoire avant validation -->
     <section id="confirmPanel" class="panel confirm-panel" aria-live="assertive">
-      <h2>Confirmation obligatoire avant validation</h2>
+      <h2>⚠ Confirmation obligatoire — Dites « Oui, valide » ou « Annule »</h2>
       <div id="confirmSummary" class="confirm-summary"></div>
       <div class="confirm-actions">
-        <button id="btnConfirmYes" type="button" class="btn btn-confirm">Oui, valide</button>
-        <button id="btnConfirmCancel" type="button" class="btn btn-stop">Annule</button>
+        <button id="btnConfirmYes" type="button" class="btn btn-confirm">✅ Oui, valide</button>
+        <button id="btnConfirmCancel" type="button" class="btn btn-stop">✖ Annule</button>
       </div>
     </section>
 
-    <!-- Commandes vocales principales -->
-    <section class="panel" aria-label="Contrôle vocal principal">
-      <h2>Contrôle vocal mains libres</h2>
-      <div class="primary-actions">
-        <button id="btnListen" type="button" class="btn btn-listen" aria-pressed="false">
-          Activer l'écoute (« Ramuntxo »)
-        </button>
-        <button id="btnStop" type="button" class="btn btn-stop">
-          Stop (couper la voix)
-        </button>
-      </div>
+    <!-- 2 boutons géants essentiels -->
+    <section class="primary-actions" aria-label="Contrôle vocal principal">
+      <button id="btnListen" type="button" class="btn btn-hero btn-listen" aria-pressed="false">
+        🎙 PARLER / ÉCOUTER
+      </button>
+      <button id="btnStop" type="button" class="btn btn-hero btn-stop">
+        ⏹ STOP — COUPER LA VOIX
+      </button>
+    </section>
 
-      <div class="quick-grid">
-        <button type="button" class="btn" data-cmd="où suis-je">Où suis-je ?</button>
-        <button type="button" class="btn" data-cmd="répète">Répète</button>
-        <button type="button" class="btn" data-cmd="épelle">Épelle</button>
-        <button type="button" class="btn" data-cmd="détails">Détails</button>
-        <button type="button" class="btn" data-cmd="moins vite">Moins vite</button>
-        <button type="button" class="btn" data-cmd="plus vite">Plus vite</button>
-        <button type="button" class="btn" data-cmd="annule">Annule</button>
-        <button type="button" class="btn" data-cmd="dodo ramuntxo">Dodo Ramuntxo</button>
+    <!-- 4 actions utiles au quotidien -->
+    <section class="panel" aria-label="Actions vocales utiles">
+      <div class="useful-grid">
+        <button type="button" class="btn" id="btnComposeGmail">✍ Dicter un e-mail Gmail</button>
+        <button type="button" class="btn" data-cmd="où suis-je">🧭 Où suis-je ?</button>
+        <button type="button" class="btn" data-cmd="répète">🔁 Répète</button>
+        <button type="button" class="btn" data-cmd="aide">❓ Aide vocale</button>
+      </div>
+    </section>
+
+    <!-- Zone Live -->
+    <section class="panel" aria-label="Dialogue vocal en direct">
+      <h2>En direct</h2>
+      <div id="liveTranscript" class="transcript-box muted" aria-live="polite">
+        Appuyez sur PARLER ou dites « Ramuntxo » (Ramountcho).
+      </div>
+      <div id="assistantReply" class="transcript-box reply" aria-live="polite" style="margin-top:10px;">
+        Bonjour, je suis Ramuntxo, prêt à vous aider en mains libres.
       </div>
 
       <form id="textForm" class="text-form" autocomplete="off">
-        <label for="textInput" class="sr-only" style="position:absolute;left:-9999px;">Saisir une commande vocale</label>
-        <input id="textInput" class="text-input" type="text" placeholder="Ou tapez une commande (ex. : Écris un mail à..., Cherche sur Google..., Où suis-je ?)" />
-        <button type="submit" class="btn">Envoyer</button>
+        <label for="textInput" class="sr-only">Saisir une commande</label>
+        <input id="textInput" class="text-input" type="text" placeholder="Commande texte de secours (ex. : Cherche pharmacie, Écris un mail, Ouvre Drive...)" />
+        <button type="submit" class="btn">Exécuter</button>
       </form>
     </section>
 
-    <!-- Transcription en direct & Réponse -->
-    <section class="grid-two">
-      <div class="panel">
-        <h2>Transcription en direct</h2>
-        <div id="liveTranscript" class="transcript-box" aria-live="polite">
-          En attente. Dites « Ramuntxo » (Ramountcho) ou appuyez sur Activer l'écoute.
-        </div>
-        <div class="meta-bar">
-          <span class="meta-pill">Mot de réveil : Ramuntxo / Ramountcho</span>
-          <span class="meta-pill">Veille : Dodo Ramuntxo</span>
-          <span class="meta-pill" id="rateDisplay">Vitesse : 100 %</span>
-        </div>
+    <!-- Accès rapides Google (compte connecté sur l'appareil) -->
+    <section class="panel" aria-label="Services Google">
+      <h2>Accès rapides Google</h2>
+      <div class="useful-grid">
+        <a class="btn btn-google" href="https://mail.google.com/" target="_blank" rel="noopener">📧 Gmail</a>
+        <a class="btn btn-google" href="https://drive.google.com/" target="_blank" rel="noopener">📁 Google Drive</a>
+        <a class="btn btn-google" href="https://calendar.google.com/" target="_blank" rel="noopener">📅 Google Agenda</a>
+        <a class="btn btn-google" href="https://www.google.fr/" target="_blank" rel="noopener">🔍 Google</a>
       </div>
-
-      <div class="panel">
-        <h2>Dernière réponse de Ramuntxo</h2>
-        <div id="assistantReply" class="transcript-box" aria-live="polite">
-          Bonjour. Je suis Ramuntxo, prêt à vous aider sur votre téléphone ou tablette.
-        </div>
-        <div class="settings-row">
-          <label for="voiceSelect">Voix française :</label>
-          <select id="voiceSelect" class="voice-select" aria-label="Choisir la voix française"></select>
-        </div>
-      </div>
-    </section>
-
-    <!-- Écosystème Google (compte déjà connecté sur l'appareil) -->
-    <section class="panel" aria-label="Accès rapide Google">
-      <h2>Écosystème Google (synchronisé via votre compte Google)</h2>
-      <div class="quick-grid">
-        <button type="button" class="btn btn-google" id="btnComposeGmail">Dicter un e-mail Gmail</button>
-        <a class="btn btn-google" href="https://mail.google.com/" target="_blank" rel="noopener">Ouvrir Gmail</a>
-        <a class="btn btn-google" href="https://drive.google.com/" target="_blank" rel="noopener">Ouvrir Google Drive</a>
-        <a class="btn btn-google" href="https://calendar.google.com/" target="_blank" rel="noopener">Ouvrir Google Agenda</a>
-        <a class="btn btn-google" href="https://www.google.com/" target="_blank" rel="noopener">Recherche Google</a>
-      </div>
-      <p class="hint-box" style="margin-top:12px;">
-        <strong>Sécurité active :</strong> Ramuntxo ne valide et n'envoie jamais rien sans votre accord explicite (« Oui, valide ») après relecture vocale complète. Aucun mot de passe n'est jamais dicté ni lu à voix haute.
-      </p>
-    </section>
-
-    <!-- Historique des actions -->
-    <section class="panel" aria-label="Historique des actions">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:12px;">
-        <h2 style="margin:0;">Historique des actions</h2>
-        <button id="btnClearHistory" type="button" class="btn" style="min-height:46px;padding:8px 14px;font-size:0.95rem;">Effacer l'historique</button>
-      </div>
-      <ul id="historyList" class="history-list"></ul>
     </section>
   </main>
+
+  <!-- Fenêtre Modale Paramètres -->
+  <div id="settingsModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="settingsTitle" hidden>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="settingsTitle">⚙ Paramètres de Ramuntxo</h2>
+        <button id="btnCloseSettings" type="button" class="btn btn-small">✖ Fermer</button>
+      </div>
+
+      <div class="setting-group">
+        <label for="voiceSelect">Voix française naturelle :</label>
+        <select id="voiceSelect" class="voice-select"></select>
+        <button id="btnTestVoice" type="button" class="btn btn-listen" style="margin-top:10px;min-height:52px;">▶ Écouter un aperçu de cette voix</button>
+      </div>
+
+      <div class="setting-group">
+        <label for="rateRange">Vitesse de parole : <strong id="rateValueLabel">105 %</strong></label>
+        <input id="rateRange" type="range" min="70" max="180" step="5" value="105" class="range-input" />
+      </div>
+
+      <div class="setting-group">
+        <label for="themeSelect">Thème de contraste :</label>
+        <select id="themeSelect" class="voice-select">
+          <option value="navy">Bleu nuit contrasté</option>
+          <option value="high_contrast">Noir pur & Jaune vif (Malvoyant haute visibilité)</option>
+        </select>
+      </div>
+
+      <div class="setting-group">
+        <label for="fontSelect">Taille du texte :</label>
+        <select id="fontSelect" class="voice-select">
+          <option value="standard">Standard</option>
+          <option value="large">Grand (recommandé)</option>
+          <option value="xlarge">Très grand (Malvoyant)</option>
+        </select>
+      </div>
+
+      <div class="setting-group checkbox-row">
+        <input id="chkAnnounceButtons" type="checkbox" checked />
+        <label for="chkAnnounceButtons">Annoncer vocalement chaque bouton sélectionné</label>
+      </div>
+
+      <div class="setting-group">
+        <button id="btnSaveSettings" type="button" class="btn btn-confirm" style="width:100%;">✅ Enregistrer et fermer</button>
+      </div>
+    </div>
+  </div>
 
   <script src="./app.js"></script>
 </body>

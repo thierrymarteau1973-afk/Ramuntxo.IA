@@ -1,129 +1,30 @@
-"""Cerveau local Ramuntxo basé sur OpenJarvis + Ollama existant (qwen2.5:7b) + outils Chrome CDP & Windows UIA."""
+"""Cerveau local Ramuntxo : pilotage instantané clavier/souris (<100 ms) + OpenJarvis/Ollama en streaming."""
 from __future__ import annotations
 
 import json
 import logging
 import re
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional
 
 import httpx
 
 from desktop.chrome_controller import ChromeCDPController
 from desktop.config import RamuntxoConfig
+from desktop.pc_control import VoicePCController
 from desktop.safety_guard import SafetyGuard
 from desktop.windows_controller import WindowsUIAController
 
 log = logging.getLogger("ramuntxo.brain")
 
-SYSTEM_PROMPT = """Tu es Ramuntxo, l'assistant vocal personnel local de Thierry sur son PC Windows.
-Règles de style absolues :
-- Parle en français naturel, courtois, concis et direct, comme un collègue de travail bienveillant.
-- Pas de formules robotiques, pas de longues listes lues mot à mot, pas de markdown (pas d'astérisques, pas de puces).
-- Donne d'abord un résumé court en 1 à 3 phrases claires ; Thierry dira "Détails" s'il veut en entendre plus.
-
-Règles de sécurité absolues (Skill confirmation-obligatoire) :
-1. Pour remplir un formulaire ou un message : remplis d'abord les champs dictés, mais NE CLIQUE JAMAIS automatiquement sur Envoyer, Valider, Confirmer, Payer ou Supprimer.
-2. Avant toute validation finale, relis l'intégralité du contenu rempli et attends l'accord vocal explicite "Oui, valide".
-3. Ne demande et ne lis JAMAIS un mot de passe ; indique d'utiliser le gestionnaire de mots de passe intégré de Google Chrome.
-4. Si un CAPTCHA ("Je ne suis pas un robot") apparaît, mets immédiatement l'action en pause sans boucler et préviens Thierry à voix haute.
-"""
-
-OLLAMA_TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "chrome_navigate",
-            "description": "Ouvre une page web ou un service Google (Gmail, Drive, Google) dans Google Chrome Ramuntxo et lit un résumé épuré.",
-            "parameters": {
-                "type": "object",
-                "properties": {"url": {"type": "string", "description": "URL complète ou nom de domaine à ouvrir"}},
-                "required": ["url"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "chrome_read_page",
-            "description": "Lit le contenu principal épuré de la page ouverte dans Google Chrome.",
-            "parameters": {
-                "type": "object",
-                "properties": {"detailed": {"type": "boolean", "description": "True pour lire en détail"}},
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "chrome_inspect_form",
-            "description": "Analyse les champs de formulaire et boutons de la page Chrome active.",
-            "parameters": {"type": "object", "properties": {}},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "chrome_fill_field",
-            "description": "Remplit un champ de formulaire dans Chrome par son label ou son nom, sans valider ni soumettre.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "field_query": {"type": "string", "description": "Nom, label ou placeholder du champ"},
-                    "value": {"type": "string", "description": "Texte à saisir dans le champ"},
-                },
-                "required": ["field_query", "value"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "chrome_click_safe",
-            "description": "Clique sur un bouton ou lien dans Chrome. Bloque automatiquement toute validation/envoi/paiement final pour demander confirmation.",
-            "parameters": {
-                "type": "object",
-                "properties": {"button_label": {"type": "string", "description": "Texte visible du bouton ou lien"}},
-                "required": ["button_label"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "windows_open_folder_or_app",
-            "description": "Ouvre un dossier Windows (Bureau, Documents, Téléchargements) ou une application (Explorateur, Bloc-notes, Calculatrice).",
-            "parameters": {
-                "type": "object",
-                "properties": {"target": {"type": "string", "description": "Nom du dossier ou de l'application"}},
-                "required": ["target"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "windows_list_windows",
-            "description": "Liste les fenêtres Windows actuellement ouvertes.",
-            "parameters": {"type": "object", "properties": {}},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "windows_focus_window",
-            "description": "Met une fenêtre Windows au premier plan.",
-            "parameters": {
-                "type": "object",
-                "properties": {"title_substring": {"type": "string", "description": "Partie du titre de la fenêtre"}},
-                "required": ["title_substring"],
-            },
-        },
-    },
-]
+SYSTEM_PROMPT = (
+    "Tu es Ramuntxo, assistant vocal français courtois, naturel et concis pour une personne aveugle sur Windows. "
+    "Réponds en 1 ou 2 phrases claires sans markdown ni listes. "
+    "Ne valide jamais un envoi/paiement sans accord 'Oui, valide' et ne demande jamais de mot de passe."
+)
 
 
 class RamuntxoBrain:
-    """Orchestrateur local connecté à OpenJarvis / Ollama + outils Chrome CDP & Windows UIA."""
+    """Orchestrateur rapide : substitution clavier/souris directe + streaming Ollama phrase par phrase."""
 
     def __init__(
         self,
@@ -136,7 +37,9 @@ class RamuntxoBrain:
         self.chrome = chrome
         self.windows = windows
         self.safety = safety
+        self.pc = VoicePCController(chrome, windows, safety)
         self.messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+        self.available_models: list[str] = []
         self.active_model = self._detect_ollama_model()
         self.openjarvis_available = self._check_openjarvis()
         self.last_details: str = ""
@@ -155,6 +58,7 @@ class RamuntxoBrain:
             r = httpx.get(f"{self.cfg.ollama_url}/api/tags", timeout=3.0)
             if r.status_code == 200:
                 names = [m["name"] for m in r.json().get("models", [])]
+                self.available_models = names
                 if self.cfg.ollama_model in names:
                     return self.cfg.ollama_model
                 for fb in self.cfg.fallback_models:
@@ -166,11 +70,35 @@ class RamuntxoBrain:
             log.warning("Ollama injoignable lors de la détection initiale : %s", exc)
         return self.cfg.ollama_model
 
+    def set_model(self, model_name: str) -> None:
+        self.cfg.ollama_model = model_name
+        self.active_model = model_name
+        self.warmup_ollama_background()
+
+    def warmup_ollama_background(self) -> None:
+        """Précharge le modèle Ollama en mémoire au démarrage pour éliminer la latence à froid."""
+        def _warm():
+            try:
+                httpx.post(
+                    f"{self.cfg.ollama_url}/api/generate",
+                    json={"model": self.active_model, "prompt": "", "keep_alive": "30m"},
+                    timeout=30.0,
+                )
+            except Exception:
+                pass
+
+        import threading
+
+        threading.Thread(target=_warm, daemon=True).start()
+
     def describe_where_am_i(self) -> tuple[str, str]:
-        """Commande prioritaire 'Où suis-je ?' / 'État' en une phrase claire + version détaillée."""
+        """Commande prioritaire 'Où suis-je ?' : fenêtre active, élément focalisé, page Chrome et formulaires."""
+        from desktop.pc_control import describe_focused_control
+
         win_ctx = self.windows.get_active_context()
         app = win_ctx.get("app", "Windows")
         title = win_ctx.get("title", "Bureau")
+        focused = describe_focused_control()
 
         chrome_part = ""
         chrome_details = ""
@@ -184,18 +112,17 @@ class RamuntxoBrain:
                     if n_fields > 0
                     else ", sans formulaire actif"
                 )
-                chrome_part = f" Dans Chrome, la page ouverte est « {ctitle} »{form_phrase}."
-                chrome_details = f"URL Chrome : {chrome_st.get('url', '')}. Boutons visibles : {chrome_st.get('buttons_count', 0)}."
+                chrome_part = f" Dans Chrome, la page est « {ctitle} »{form_phrase}."
+                chrome_details = f"URL : {chrome_st.get('url', '')}. Boutons visibles : {chrome_st.get('buttons_count', 0)}."
 
+        mode_part = " Mode dictée actif." if self.pc.dictation_mode else ""
         pending_part = ""
         if self.safety.has_pending and self.safety.pending:
             pending_part = f" Une confirmation est en attente pour {self.safety.pending.description}."
 
-        summary = f"Vous êtes dans {app}, fenêtre « {title} ».{chrome_part}{pending_part} Vous pouvez dicter une action, dire Détails, ou Dodo Ramuntxo."
-        details = (
-            f"{summary} {chrome_details} "
-            f"Contrôles visibles : {', '.join(c['name'] for c in win_ctx.get('controls_preview', [])[:5]) or 'aucun détecté'}."
-        )
+        focus_part = f" Focus actuel : {focused}" if focused else ""
+        summary = f"Vous êtes dans {app}, fenêtre « {title} ».{focus_part}{chrome_part}{mode_part}{pending_part}"
+        details = f"{summary} {chrome_details}"
         self.last_details = details
         return summary.strip(), details.strip()
 
@@ -204,46 +131,63 @@ class RamuntxoBrain:
         text: str,
         announce: Optional[Callable[[str], None]] = None,
     ) -> Optional[dict[str, Any]]:
-        """Traite instantanément les intentions web/Windows très directes (pour une réactivité optimale)."""
+        # 1. Si Mode Dictée actif -> taper directement dans la fenêtre active !
+        if self.pc.dictation_mode:
+            return self.pc.handle_dictation_utterance(text)
+
+        # 2. Substitution clavier / souris instantanée (<50 ms)
+        pc_res = self.pc.try_instant_command(text)
+        if pc_res is not None:
+            if pc_res.get("details"):
+                self.last_details = pc_res["details"]
+            return pc_res
+
         low = text.lower().strip()
 
-        # 1. Ouverture rapide de sites / services Google
+        # 3. Ouverture rapide de sites / services Google / dossiers Windows
         quick_urls = {
             "gmail": "https://mail.google.com/",
+            "mes mails": "https://mail.google.com/",
+            "mes emails": "https://mail.google.com/",
             "google drive": "https://drive.google.com/",
+            "mon drive": "https://drive.google.com/",
             "drive": "https://drive.google.com/",
             "google agenda": "https://calendar.google.com/",
+            "mon agenda": "https://calendar.google.com/",
             "agenda": "https://calendar.google.com/",
             "google": "https://www.google.fr/",
+            "chrome": "https://www.google.fr/",
         }
-        if low.startswith(("ouvre ", "ouvrir ", "va sur ", "aller sur ")):
-            target = re.sub(r"^(ouvre|ouvrir|va sur|aller sur)\s+", "", low).strip(" .!?")
-            if target in quick_urls:
+        if low.startswith(("ouvre ", "ouvrir ", "va sur ", "aller sur ", "lance ", "lancer ")):
+            target = re.sub(r"^(ouvre|ouvrir|va sur|aller sur|lance|lancer)\s+(?:mes\s+|mon\s+|le\s+|la\s+)?", "", low).strip(" .!?")
+            full_target = re.sub(r"^(ouvre|ouvrir|va sur|aller sur|lance|lancer)\s+", "", low).strip(" .!?")
+            if full_target in quick_urls or target in quick_urls:
+                url = quick_urls.get(full_target) or quick_urls[target]
                 if announce:
-                    announce(f"J'ouvre {target} dans Chrome...")
-                res = self.chrome.navigate(quick_urls[target])
+                    announce(f"J'ouvre {target}...")
+                res = self.chrome.navigate(url)
                 return self._format_chrome_nav_result(res)
-            if target in ("bureau", "documents", "téléchargements", "telechargements", "explorateur", "bloc-notes", "bloc notes", "calculatrice"):
+            if target in ("bureau", "documents", "téléchargements", "telechargements", "images", "musique", "explorateur", "bloc-notes", "bloc notes", "notepad", "calculatrice"):
                 res = self.windows.open_folder_or_app(target)
-                return {"reply": f"J'ai ouvert {target}." if res.get("ok") else res.get("error", "Impossible d'ouvrir.")}
+                return {"reply": f"J'ai ouvert {target}." if res.get("ok") else res.get("error", "Impossible d'ouvrir."), "instant_ack": True}
             if "." in target and " " not in target:
                 if announce:
-                    announce("Je cherche la page...")
+                    announce("J'ouvre la page...")
                 res = self.chrome.navigate(target)
                 return self._format_chrome_nav_result(res)
 
-        # 2. Recherche Google directe
-        m_search = re.match(r"^(?:re)?cherche(?:\s+sur\s+google)?\s+(.+)$", text, re.IGNORECASE)
+        # 4. Recherche Google directe
+        m_search = re.match(r"^(?:re)?cherche(?:\s+sur\s+(?:google|internet))?\s+(.+)$", text, re.IGNORECASE)
         if m_search:
             q = m_search.group(1).strip()
             if announce:
-                announce("Je lance la recherche sur Google...")
+                announce("Je cherche sur Google...")
             from urllib.parse import quote_plus
 
             res = self.chrome.navigate(f"https://www.google.fr/search?q={quote_plus(q)}")
             return self._format_chrome_nav_result(res)
 
-        # 3. Remplir un champ dans Chrome
+        # 5. Remplir un champ dans Chrome
         m_fill = re.match(
             r"^(?:remplis?|saisis?|ecris|écris)\s+(?:le\s+champ\s+)?(.+?)\s+(?:avec|par)\s+(.+)$",
             text,
@@ -253,7 +197,7 @@ class RamuntxoBrain:
             field_q = m_fill.group(1).strip(" «»\"'")
             val = m_fill.group(2).strip(" «»\"'")
             if announce:
-                announce(f"Je remplis le champ {field_q}...")
+                announce(f"Je remplis {field_q}...")
             try:
                 res = self.chrome.fill_field(field_q, val)
             except PermissionError as exc:
@@ -263,26 +207,26 @@ class RamuntxoBrain:
             if res.get("ok"):
                 self.last_field_filled = field_q
                 return {
-                    "reply": f"C'est rempli dans le champ {field_q} : {val}. Je n'ai rien validé. Dites-moi la suite ou demandez une relecture avant validation.",
+                    "reply": f"Champ {field_q} rempli avec {val}. Rien n'est validé.",
                     "details": f"Champ {field_q} rempli avec la valeur exacte : {val}.",
                 }
-            return {"reply": res.get("error", "Je n'ai pas trouvé ce champ.")}
+            return {"reply": res.get("error", "Champ introuvable.")}
 
-        # 4. Clic / validation dans Chrome
+        # 6. Clic sur un élément par nom dans Chrome ou Windows
         m_click = re.match(r"^(?:clique\s+sur|appuie\s+sur|valide|envoie|envoyer)\s*(.*)$", text, re.IGNORECASE)
         if m_click:
             btn = m_click.group(1).strip(" «»\"'") or text.split()[0]
-            res = self.chrome.click_safe(btn)
+            if self.pc._is_chrome_foreground():
+                res = self.chrome.click_safe(btn)
+            else:
+                res = self.windows.invoke_control(btn)
             if res.get("requires_confirmation"):
-                return {
-                    "reply": res["readback"],
-                    "requires_confirmation": True,
-                }
+                return {"reply": res["readback"], "requires_confirmation": True}
             if res.get("paused_for_captcha"):
                 return {"reply": res["message"]}
             if res.get("ok"):
-                return {"reply": f"J'ai cliqué sur {res.get('clicked', btn)}."}
-            return {"reply": res.get("error", f"Impossible de trouver le bouton {btn}.")}
+                return {"reply": f"Cliqué sur {res.get('clicked') or res.get('invoked') or btn}.", "instant_ack": True}
+            return {"reply": res.get("error", f"Bouton {btn} introuvable.")}
 
         return None
 
@@ -292,129 +236,74 @@ class RamuntxoBrain:
         if not res.get("ok"):
             return {"reply": res.get("error", "Impossible d'ouvrir la page.")}
         n_fields = res.get("form_fields_count", 0)
-        form_msg = f" Formulaire trouvé, {n_fields} champ{'s' if n_fields > 1 else ''} à remplir." if n_fields > 0 else ""
+        form_msg = f" Formulaire trouvé, {n_fields} champ{'s' if n_fields > 1 else ''}." if n_fields > 0 else ""
         self.last_details = res.get("details", res.get("summary", ""))
         return {
             "reply": f"{res.get('summary', 'Page ouverte.')}{form_msg}",
             "details": self.last_details,
         }
 
-    def _dispatch_tool(self, name: str, args: dict[str, Any], announce: Optional[Callable[[str], None]]) -> dict[str, Any]:
+    def stream_ollama_sentences(self, user_text: str) -> Iterator[str]:
+        """Interroge Ollama en STREAMING et émet chaque phrase dès qu'elle est prête (latence minimale !)."""
+        self.messages.append({"role": "user", "content": user_text})
+        if len(self.messages) > 12:
+            self.messages = [self.messages[0]] + self.messages[-10:]
+
+        payload = {
+            "model": self.active_model,
+            "messages": self.messages,
+            "stream": True,
+            "keep_alive": "25m",
+            "options": {"temperature": 0.35, "num_ctx": 4096, "num_predict": 200},
+        }
+        full_reply = []
+        buf = ""
         try:
-            if name == "chrome_navigate":
-                if announce:
-                    announce("Je cherche la page...")
-                return self.chrome.navigate(args.get("url", ""))
-            if name == "chrome_read_page":
-                if announce:
-                    announce("Je lis la page...")
-                return self.chrome.read_page(detailed=bool(args.get("detailed", False)))
-            if name == "chrome_inspect_form":
-                if announce:
-                    announce("J'analyse le formulaire...")
-                return self.chrome.inspect_form()
-            if name == "chrome_fill_field":
-                if announce:
-                    announce("Je remplis le champ...")
-                fq = args.get("field_query", "")
-                res = self.chrome.fill_field(fq, args.get("value", ""))
-                if res.get("ok"):
-                    self.last_field_filled = fq
-                return res
-            if name == "chrome_click_safe":
-                return self.chrome.click_safe(args.get("button_label", ""))
-            if name == "windows_open_folder_or_app":
-                return self.windows.open_folder_or_app(args.get("target", ""))
-            if name == "windows_list_windows":
-                return {"windows": self.windows.list_windows()}
-            if name == "windows_focus_window":
-                return self.windows.focus_window(args.get("title_substring", ""))
-            return {"error": f"Outil inconnu : {name}"}
-        except PermissionError as exc:
-            return {"error": str(exc)}
+            with httpx.stream("POST", f"{self.cfg.ollama_url}/api/chat", json=payload, timeout=90.0) as resp:
+                resp.raise_for_status()
+                for line in resp.iter_lines():
+                    if not line:
+                        continue
+                    data = json.loads(line)
+                    token = (data.get("message") or {}).get("content", "")
+                    if token:
+                        buf += token
+                        full_reply.append(token)
+                        # Dès qu'une fin de phrase arrive, l'émettre immédiatement au TTS !
+                        if re.search(r"[.!?…]\s*$", buf) and len(buf.strip()) >= 14:
+                            cleaned = self._clean_for_speech(buf)
+                            if cleaned:
+                                yield cleaned
+                            buf = ""
+                    if data.get("done"):
+                        break
+            if buf.strip():
+                cleaned = self._clean_for_speech(buf)
+                if cleaned:
+                    yield cleaned
+            final_text = self._clean_for_speech("".join(full_reply))
+            if final_text:
+                self.messages.append({"role": "assistant", "content": final_text})
+                self.last_details = final_text
         except Exception as exc:
-            return {"error": str(exc)}
+            log.error("Erreur Ollama streaming : %s", exc)
+            yield "Je n'arrive pas à joindre Ollama en local pour le moment."
 
     def ask(
         self,
         user_text: str,
         announce: Optional[Callable[[str], None]] = None,
     ) -> dict[str, Any]:
-        """Traite une demande en français via raccourci rapide puis Ollama local (qwen2.5:7b) + outils."""
+        """Point d'entrée synchrone (pour tests et requêtes directes)."""
         fast = self._fast_local_intent(user_text, announce=announce)
         if fast is not None:
             return fast
-
-        self.messages.append({"role": "user", "content": user_text})
-        # Conserver un historique compact pour des réponses rapides
-        if len(self.messages) > 12:
-            self.messages = [self.messages[0]] + self.messages[-10:]
-
-        # N'attacher les schémas d'outils que lorsqu'une action Chrome/Windows/Web est probable (divise la latence par 10 !)
-        action_hints = (
-            "chrome", "page", "site", "web", "internet", "google", "gmail", "drive",
-            "formulaire", "champ", "rempli", "clique", "bouton", "fenetre", "fenêtre",
-            "dossier", "bureau", "document", "ouvre", "ouvrir", "lis", "lire", "mail", "message"
-        )
-        low_u = user_text.lower()
-        attach_tools = any(h in low_u for h in action_hints)
-
-        try:
-            for _step in range(3):
-                payload: dict[str, Any] = {
-                    "model": self.active_model,
-                    "messages": self.messages,
-                    "stream": False,
-                    "keep_alive": "20m",
-                    "options": {"temperature": 0.35, "num_ctx": 4096, "num_predict": 220},
-                }
-                if attach_tools:
-                    payload["tools"] = OLLAMA_TOOLS
-                r = httpx.post(f"{self.cfg.ollama_url}/api/chat", json=payload, timeout=120.0)
-                r.raise_for_status()
-                msg = r.json().get("message", {})
-                tool_calls = msg.get("tool_calls") or []
-
-                if not tool_calls:
-                    reply = self._clean_for_speech(msg.get("content", ""))
-                    self.messages.append({"role": "assistant", "content": reply})
-                    self.last_details = reply
-                    return {"reply": reply, "details": reply}
-
-                self.messages.append(msg)
-                for tc in tool_calls:
-                    fn = tc.get("function", {})
-                    fname = fn.get("name", "")
-                    fargs = fn.get("arguments", {})
-                    if isinstance(fargs, str):
-                        try:
-                            fargs = json.loads(fargs)
-                        except Exception:
-                            fargs = {}
-                    result = self._dispatch_tool(fname, fargs, announce)
-
-                    # Si confirmation obligatoire ou CAPTCHA déclenché, retourner immédiatement sans laisser le LLM contourner !
-                    if isinstance(result, dict) and result.get("requires_confirmation"):
-                        return {
-                            "reply": result["readback"],
-                            "requires_confirmation": True,
-                        }
-                    if isinstance(result, dict) and result.get("paused_for_captcha"):
-                        return {"reply": result["message"]}
-
-                    self.messages.append(
-                        {"role": "tool", "content": json.dumps(result, ensure_ascii=False)}
-                    )
-
-            return {"reply": "Action terminée."}
-        except Exception as exc:
-            log.error("Erreur Ollama : %s", exc)
-            return {
-                "reply": "Je n'arrive pas à joindre Ollama en local pour le moment. Vérifiez qu'Ollama est bien démarré."
-            }
+        chunks = list(self.stream_ollama_sentences(user_text))
+        reply = " ".join(chunks).strip() or "C'est fait."
+        return {"reply": reply, "details": reply}
 
     @staticmethod
     def _clean_for_speech(text: str) -> str:
         text = re.sub(r"[*#`_]+", "", text or "")
         text = re.sub(r"\s+", " ", text).strip()
-        return text or "C'est fait."
+        return text

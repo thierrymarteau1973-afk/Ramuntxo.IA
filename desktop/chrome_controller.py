@@ -270,6 +270,37 @@ class ChromeCDPController:
     def inspect_form(self) -> dict[str, Any]:
         return self._with_page(lambda page, _ctx: self._extract_form_structure(page))
 
+    def list_interactive_elements(self) -> dict[str, Any]:
+        """Retourne une liste ordonnée des boutons, liens et champs cliquables visibles dans Chrome."""
+        def _op(page, _ctx):
+            raw = page.evaluate(
+                """() => {
+                    const isVis = (el) => {
+                        const r = el.getBoundingClientRect();
+                        const s = window.getComputedStyle(el);
+                        return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+                    };
+                    const seen = new Set();
+                    const out = [];
+                    document.querySelectorAll('button, a[href], input[type="submit"], input[type="button"], [role="button"], [role="link"]').forEach((el) => {
+                        if (!isVis(el)) return;
+                        const label = (el.innerText || el.value || el.getAttribute('aria-label') || el.title || '').replace(/\\s+/g, ' ').trim();
+                        if (!label || label.length > 80 || seen.has(label.toLowerCase())) return;
+                        seen.add(label.toLowerCase());
+                        const tag = el.tagName.toLowerCase();
+                        out.push({
+                            source: 'chrome',
+                            kind: tag === 'a' ? 'Lien' : 'Bouton',
+                            label: label
+                        });
+                    });
+                    return out.slice(0, 25);
+                }"""
+            )
+            return {"ok": True, "elements": raw}
+
+        return self._with_page(_op)
+
     def _extract_form_structure(self, page) -> dict[str, Any]:
         data = page.evaluate(
             """() => {
